@@ -1,0 +1,100 @@
+name: Strict backlink audit
+on:
+  push:
+    paths: ['.github/workflows/strict-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - run: pip install playwright
+      - run: playwright install --with-deps chromium
+      - name: Inspect submission terms and sample outbound links
+        run: |
+          python - <<'PY'
+          import asyncio,re,csv,json
+          from urllib.parse import urlparse,urljoin
+          from playwright.async_api import async_playwright
+          targets=[
+          ('PeerPush','https://peerpush.com/submit-ai-tool'),
+          ('PitchWall','https://pitchwall.co/submit'),
+          ('Project Hunt','https://projecthunt.me/submit/'),
+          ('GreatestStartups','https://greateststartups.com/submit'),
+          ('Upfynd','https://upfynd.com/submit'),
+          ('Dodo Payments Index','https://index.dodopayments.com/submit'),
+          ('directree','https://www.directree.io/submit'),
+          ('Verified Tools','https://www.verifiedtools.info/submit'),
+          ('The Tool Directory','https://thetooldirectory.com/submit-a-tool/'),
+          ('Startup Dope','https://startupdope.com/submit'),
+          ('LinkCentre','https://www.linkcentre.com/addurl/'),
+          ('BSDirectory','https://directory.project-bs.com/submit'),
+          ('RealRank','https://www.realrank.lol/submit')]
+          free=re.compile(r'free (?:submission|listing|launch)|free to submit|(?:submit|list|launch|add)[^.!?\n]{0,60}(?:for free|at no cost)|\$0\b',re.I)
+          restriction=re.compile(r'badge|reciprocal|backlink|link back|link to us|embed|widget|logo on your|exchange|verification|upvot',re.I)
+          explicit=re.compile(r'no (?:required )?(?:reciprocal link|backlink|badge)|(?:badge|reciprocal link|backlink) (?:is )?(?:optional|not required)|without (?:a )?(?:badge|reciprocal link|backlink)',re.I)
+          async def main():
+            async with async_playwright() as p:
+              browser=await p.chromium.launch()
+              sem=asyncio.Semaphore(3)
+              async def audit(name,url):
+                async with sem:
+                  ctx=await browser.new_context()
+                  page=await ctx.new_page()
+                  async def route(r):
+                    if r.request.method not in ('GET','HEAD','OPTIONS') or r.request.resource_type in ('image','font','media'): await r.abort()
+                    else: await r.continue_()
+                  await page.route('**/*',route)
+                  result=dict(name=name,entry=url,status='manual_review',free_evidence=[],condition_evidence=[],explicit_waiver=[],forms=[],sample_links=[],errors=[])
+                  async def visit(u):
+                    r=await page.goto(u,wait_until='domcontentloaded',timeout=20000)
+                    await page.wait_for_timeout(1000)
+                    if not r or r.status>=400: raise ValueError('HTTP '+str(r.status if r else 'unknown'))
+                    return await page.locator('body').inner_text(timeout=6000)
+                  try:
+                    t=await visit(url)
+                    origin=urlparse(page.url).hostname
+                    links=await page.locator('a[href]').evaluate_all("(els)=>els.map(a=>({url:a.href,label:(a.innerText||'').trim()}))")
+                    pages=[page.url]
+                    for a in links:
+                      if urlparse(a['url']).hostname==origin and re.search(r'^(pricing|faq|terms(?: of service)?|submission guidelines|how it works|guidelines)$',a['label'],re.I): pages.append(a['url'])
+                    for u in list(dict.fromkeys(pages))[:6]:
+                      try:
+                        t=await visit(u)
+                        for pattern,key in [(free,'free_evidence'),(restriction,'condition_evidence'),(explicit,'explicit_waiver')]:
+                          for m in list(pattern.finditer(t))[:25]:
+                            result[key].append({'url':page.url,'text':t[max(0,m.start()-100):m.end()+130].replace('\n',' ')})
+                        fields=await page.locator('input:not([type=hidden]),textarea,select').evaluate_all("(els)=>els.map(e=>({name:e.name,type:e.type,placeholder:e.placeholder,required:e.required}))")
+                        if fields: result['forms'].append({'url':page.url,'fields':fields})
+                      except Exception as e: result['errors'].append(str(e)[:160])
+                    samples=[a['url'] for a in links if urlparse(a['url']).hostname==origin and re.search(r'/(product|products|tool|tools|startup|startups|listing)/[^/?#]+',urlparse(a['url']).path)]
+                    for u in list(dict.fromkeys(samples))[:2]:
+                      try:
+                        await visit(u)
+                        outbound=await page.locator('a[href]').evaluate_all("(els)=>els.map(a=>({url:a.href,rel:a.rel,label:(a.innerText||'').trim()}))")
+                        result['sample_links'].append({'page':page.url,'links':[a for a in outbound if a['url'].startswith('https://') and urlparse(a['url']).hostname!=origin][:40]})
+                      except Exception as e: result['errors'].append(str(e)[:160])
+                    result['status']='waiver_evidence_review' if result['free_evidence'] and result['explicit_waiver'] else 'conditions_review' if result['condition_evidence'] else 'no_condition_evidence_not_verified'
+                  except Exception as e: result['errors'].append(str(e)[:160])
+                  finally: await ctx.close()
+                  return result
+              results=await asyncio.gather(*(audit(*x) for x in targets))
+              await browser.close()
+            with open('strict-report.json','w') as f: json.dump(results,f,indent=2,ensure_ascii=False)
+            with open('strict-summary.csv','w',newline='') as f:
+              w=csv.writer(f); w.writerow(['name','entry','status','free_evidence','condition_evidence','explicit_waiver','sample_links','errors'])
+              for x in results:
+                w.writerow([x['name'],x['entry'],x['status'],*[json.dumps(x[k],ensure_ascii=False) for k in ['free_evidence','condition_evidence','explicit_waiver','sample_links','errors']]])
+                print(x['name'],x['status'],'free',len(x['free_evidence']),'conditions',len(x['condition_evidence']),'waivers',len(x['explicit_waiver']),'samples',len(x['sample_links']))
+                for k in ['explicit_waiver','condition_evidence']:
+                  for e in x[k][:4]: print(k,e['url'],e['text'])
+          asyncio.run(main())
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strict-backlink-audit
+          path: |
+            strict-report.json
+            strict-summary.csv
