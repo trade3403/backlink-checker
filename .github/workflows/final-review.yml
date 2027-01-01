@@ -1,0 +1,93 @@
+name: Final candidate review
+on:
+  push:
+    paths: ['.github/workflows/final-review.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - run: pip install playwright
+      - run: playwright install --with-deps chromium
+      - name: Capture public evidence without submitting
+        run: |
+          python - <<'PY'
+          import asyncio,json,re
+          from urllib.parse import urlparse
+          from playwright.async_api import async_playwright
+          targets={
+          'RealRank':['https://www.realrank.lol/submit'],
+          'GreatestStartups':['https://greateststartups.com/submit'],
+          'PitchWall':['https://pitchwall.co/submit'],
+          'PeerPush':['https://peerpush.com/submit-ai-tool','https://peerpush.com/pricing'],
+          'Project Hunt':['https://projecthunt.me/submit/'],
+          'Upfynd':['https://upfynd.com/submit'],
+          'Dodo Payments Index':['https://index.dodopayments.com/submit'],
+          'The Tool Directory':['https://thetooldirectory.com/submit-a-tool/','https://thetooldirectory.com/faq/'],
+          'Startup Dope':['https://startupdope.com/submit'],
+          'LinkCentre':['https://www.linkcentre.com/addurl/']}
+          async def main():
+            async with async_playwright() as p:
+              browser=await p.chromium.launch()
+              sem=asyncio.Semaphore(3)
+              async def inspect(name,urls):
+                async with sem:
+                  ctx=await browser.new_context()
+                  page=await ctx.new_page()
+                  async def route(r):
+                    if r.request.method not in ('GET','HEAD','OPTIONS') or r.request.resource_type in ('image','media','font'): await r.abort()
+                    else: await r.continue_()
+                  await page.route('**/*',route)
+                  result={'name':name,'pages':[],'samples':[],'errors':[]}
+                  async def visit(u):
+                    r=await page.goto(u,wait_until='domcontentloaded',timeout=20000)
+                    if not r or r.status>=400: raise ValueError('HTTP '+str(r.status if r else 'unknown'))
+                    await page.wait_for_timeout(800)
+                  try:
+                    for u in urls:
+                      try:
+                        await visit(u)
+                        data=await page.evaluate("""()=>({url:location.href,text:document.body.innerText,forms:[...document.querySelectorAll('form')].map(f=>({action:f.action,method:f.method,text:f.innerText,fields:[...f.querySelectorAll('input,textarea,select')].filter(e=>e.type!=='hidden').map(e=>({name:e.name,type:e.type,required:e.required,placeholder:e.placeholder}))})),links:[...document.querySelectorAll('a[href]')].map(a=>({url:a.href,label:a.innerText,rel:a.rel}))})""")
+                        result['pages'].append(data)
+                      except Exception as e: result['errors'].append(str(e)[:200])
+                    if result['pages']:
+                      origin=urlparse(result['pages'][0]['url']).hostname
+                      home='https://'+origin
+                      await visit(home)
+                      links=await page.locator('a[href]').evaluate_all("(els)=>els.map(a=>a.href)")
+                      candidates=[u for u in links if urlparse(u).hostname==origin and re.search(r'/(product|products|tool|tools|startup|startups|listing)/[^/?#]+/?$',urlparse(u).path) and not re.search(r'/submit|/new|/edit|/category',u)]
+                      for u in list(dict.fromkeys(candidates))[:3]:
+                        try:
+                          await visit(u)
+                          data=await page.evaluate("""()=>({url:location.href,title:document.title,robots:document.querySelector('meta[name=robots]')?.content||'',links:[...document.querySelectorAll('main a[href],article a[href]')].map(a=>({url:a.href,label:a.innerText,rel:a.rel}))})""")
+                          data['links']=[a for a in data['links'] if a['url'].startswith('https://') and urlparse(a['url']).hostname!=origin]
+                          result['samples'].append(data)
+                        except Exception as e: result['errors'].append(str(e)[:200])
+                  except Exception as e: result['errors'].append(str(e)[:200])
+                  finally: await ctx.close()
+                  return result
+              results=await asyncio.gather(*(inspect(k,v) for k,v in targets.items()))
+              await browser.close()
+            with open('final-evidence.json','w') as f: json.dump(results,f,ensure_ascii=False,indent=2)
+            for x in results:
+              print('CANDIDATE',x['name'],'pages',len(x['pages']),'samples',len(x['samples']))
+              for page in x['pages']:
+                print('PAGE',page['url'])
+                lines=page['text'].splitlines()
+                indices=set()
+                for i,line in enumerate(lines):
+                  if re.search(r'free|\$0|badge|reciprocal|backlink|link back|embed|mandatory|require|optional|sign in|log in',line,re.I):
+                    indices.update(range(max(0,i-1),min(len(lines),i+2)))
+                print('TERMS',' | '.join(lines[i] for i in sorted(indices))[:6500])
+                print('FORMS',json.dumps(page['forms'],ensure_ascii=False)[:2500])
+              for s in x['samples']: print('SAMPLE',json.dumps(s,ensure_ascii=False)[:1800])
+              print('ERRORS',x['errors'])
+          asyncio.run(main())
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: final-candidate-evidence
+          path: final-evidence.json
